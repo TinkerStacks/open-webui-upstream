@@ -146,7 +146,9 @@ RUN if [ "$USE_SLIM" = "true" ] && { [ "$USE_CUDA" = "true" ] || [ "$USE_OLLAMA"
 
 # Keep the slim runtime free of local document/audio processing tools.
 # Git-based tool requirements require the standard image.
+# main-patched: upgrade OS packages so daily rebuilds pick up Debian security fixes
 RUN apt-get update && \
+    apt-get upgrade -y --no-install-recommends && \
     apt-get install -y --no-install-recommends \
     curl jq ca-certificates \
     && if [ "$USE_SLIM" != "true" ]; then \

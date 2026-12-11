@@ -1,0 +1,305 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Patched build — daily CVE-refresh builds of the main-patched branch
+#
+# - Runs daily (schedule), on pushes to main-patched, and manually.
+# - Scheduled runs build with --pull and --no-cache so base-image and OS
+#   package security fixes are picked up even when no code changed.
+# - Pushes multi-arch images to ghcr.io/<owner>/<repo> with tags:
+#     <version>-patched[-variant]              moving tag, latest daily build
+#     <version>-patched.<YYYYMMDD>[-variant]   dated build, for pinning/rollback
+#     latest[-variant], <variant>              moving tags
+#     git-<sha>[-variant]
+# - Pull requests into main-patched get a build-only check (amd64, no push).
+#
+# NOTE: GitHub only runs `schedule` triggers from the DEFAULT branch, so
+# main-patched must be set as the repository's default branch.
+# ─────────────────────────────────────────────────────────────────────────────
+name: Patched build
+
+on:
+  schedule:
+    - cron: '17 3 * * *' # daily, 03:17 UTC
+  push:
+    branches: [main-patched]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  pull_request:
+    branches: [main-patched]
+  workflow_dispatch:
+    inputs:
+      no_cache:
+        description: 'Build without cache (refresh all layers)'
+        type: boolean
+        default: true
+
+concurrency:
+  group: patched-build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+  PATCHED_BRANCH: main-patched
+  TRIVY_VERSION: '0.58.1'
+
+jobs:
+  # ── Build-only check for PRs (e.g. dependency / base image bumps) ────────
+  pr-check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - name: main
+            build_args: ''
+          - name: slim
+            build_args: 'USE_SLIM=true'
+    steps:
+      - uses: actions/checkout@v5.1.0
+      - uses: docker/setup-buildx-action@v3.12.0
+      - name: Build (no push)
+        uses: docker/build-push-action@v5.4.0
+        with:
+          context: .
+          push: false
+          pull: true
+          platforms: linux/amd64
+          build-args: |
+            BUILD_HASH=${{ github.sha }}
+            BUILD_CHANNEL=main
+            NODE_OPTIONS=--max-old-space-size=12288
+            ${{ matrix.variant.build_args }}
+
+  # ── Resolve version, date and build mode ─────────────────────────────────
+  prepare:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      ref: ${{ steps.vars.outputs.ref }}
+      sha: ${{ steps.vars.outputs.sha }}
+      version: ${{ steps.vars.outputs.version }}
+      date: ${{ steps.vars.outputs.date }}
+      no_cache: ${{ steps.vars.outputs.no_cache }}
+      is_patched_branch: ${{ steps.vars.outputs.is_patched_branch }}
+    steps:
+      - uses: actions/checkout@v5.1.0
+        with:
+          # Scheduled runs always build main-patched, whatever the default branch is.
+          ref: ${{ github.event_name == 'schedule' && env.PATCHED_BRANCH || github.ref }}
+
+      - name: Resolve build variables
+        id: vars
+        run: |
+          set -euo pipefail
+          ref="$(git rev-parse --abbrev-ref HEAD)"
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$(jq -r '.version' package.json)" >> "$GITHUB_OUTPUT"
+          echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+          echo "is_patched_branch=$([ "$ref" = "$PATCHED_BRANCH" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          case "${{ github.event_name }}" in
+            schedule) no_cache=true ;;
+            workflow_dispatch) no_cache="${{ inputs.no_cache }}" ;;
+            *) no_cache=false ;;
+          esac
+          echo "no_cache=${no_cache}" >> "$GITHUB_OUTPUT"
+
+  # ── Per-arch, per-variant image builds (pushed by digest) ────────────────
+  build:
+    needs: [prepare]
+    runs-on: ${{ matrix.platform.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - arch: linux/amd64
+            runner: ubuntu-latest
+          - arch: linux/arm64
+            runner: ubuntu-24.04-arm
+        variant:
+          - name: main
+            build_args: ''
+            free_disk: false
+          - name: slim
+            build_args: 'USE_SLIM=true'
+            free_disk: false
+          - name: cuda
+            build_args: 'USE_CUDA=true'
+            free_disk: true
+          # Uncomment to also publish these upstream variants:
+          # - name: cuda126
+          #   build_args: |
+          #     USE_CUDA=true
+          #     USE_CUDA_VER=cu126
+          #   free_disk: true
+          # - name: ollama
+          #   build_args: 'USE_OLLAMA=true'
+          #   free_disk: false
+    steps:
+      - name: Prepare environment
+        run: |
+          echo "FULL_IMAGE_NAME=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          platform=${{ matrix.platform.arch }}
+          echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
+
+      - name: Free disk space
+        if: matrix.variant.free_disk
+        run: rm -rf /opt/hostedtoolcache
+
+      - uses: actions/checkout@v5.1.0
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - uses: docker/setup-buildx-action@v3.12.0
+
+      - uses: docker/login-action@v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v5.4.0
+        with:
+          context: .
+          pull: true
+          no-cache: ${{ needs.prepare.outputs.no_cache == 'true' }}
+          platforms: ${{ matrix.platform.arch }}
+          outputs: type=image,name=${{ env.FULL_IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=${{ env.FULL_IMAGE_NAME }}:cache-${{ matrix.variant.name }}-${{ env.PLATFORM_PAIR }}
+          cache-to: type=registry,ref=${{ env.FULL_IMAGE_NAME }}:cache-${{ matrix.variant.name }}-${{ env.PLATFORM_PAIR }},mode=max
+          sbom: true
+          provenance: mode=max
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}-patched.${{ needs.prepare.outputs.date }}
+          build-args: |
+            BUILD_HASH=${{ needs.prepare.outputs.sha }}
+            BUILD_CHANNEL=main
+            NODE_OPTIONS=--max-old-space-size=12288
+            ${{ matrix.variant.build_args }}
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: digests-${{ matrix.variant.name }}-${{ env.PLATFORM_PAIR }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # ── Assemble multi-arch manifests and apply tags ─────────────────────────
+  merge:
+    needs: [prepare, build]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - name: main
+            suffix: ''
+          - name: slim
+            suffix: '-slim'
+          - name: cuda
+            suffix: '-cuda'
+    steps:
+      - name: Prepare environment
+        run: echo "FULL_IMAGE_NAME=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v5.0.0
+        with:
+          pattern: digests-${{ matrix.variant.name }}-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Check digests
+        run: |
+          count=$(find /tmp/digests -type f | wc -l | tr -d ' ')
+          if [ "$count" -lt 2 ]; then
+            echo "::error::${{ matrix.variant.name }}: found $count digest(s), need 2 (one per arch)."
+            exit 1
+          fi
+
+      - uses: docker/setup-buildx-action@v3.12.0
+
+      - uses: docker/login-action@v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create manifest list and push
+        working-directory: /tmp/digests
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DATE: ${{ needs.prepare.outputs.date }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          SUFFIX: ${{ matrix.variant.suffix }}
+          VARIANT: ${{ matrix.variant.name }}
+          IS_PATCHED_BRANCH: ${{ needs.prepare.outputs.is_patched_branch }}
+        run: |
+          set -euo pipefail
+          tags=("git-${SHA::7}${SUFFIX}")
+          if [ "$IS_PATCHED_BRANCH" = "true" ]; then
+            tags+=("${VERSION}-patched${SUFFIX}" "${VERSION}-patched.${DATE}${SUFFIX}" "latest${SUFFIX}")
+            [ -n "$SUFFIX" ] && tags+=("${VARIANT}")
+          fi
+          args=()
+          for t in "${tags[@]}"; do args+=(-t "${FULL_IMAGE_NAME}:${t}"); done
+          docker buildx imagetools create "${args[@]}" $(printf "${FULL_IMAGE_NAME}@sha256:%s " *)
+          docker buildx imagetools inspect "${FULL_IMAGE_NAME}:${tags[0]}"
+          {
+            echo "### ${VARIANT}"
+            for t in "${tags[@]}"; do echo "- \`${FULL_IMAGE_NAME}:${t}\`"; done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Vulnerability report (non-blocking) ──────────────────────────────────
+  scan:
+    needs: [prepare, merge]
+    if: ${{ !cancelled() && needs.merge.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        suffix: ['', '-slim', '-cuda']
+    steps:
+      - name: Trivy scan (HIGH/CRITICAL, fixable only)
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sha='${{ needs.prepare.outputs.sha }}'
+          image="${REGISTRY}/${GITHUB_REPOSITORY,,}:git-${sha::7}${{ matrix.suffix }}"
+          docker run --rm -e TRIVY_USERNAME -e TRIVY_PASSWORD \
+            "aquasec/trivy:${TRIVY_VERSION}" image \
+            --platform linux/amd64 --scanners vuln \
+            --severity HIGH,CRITICAL --ignore-unfixed \
+            --format table "$image" | tee /tmp/trivy.txt
+          {
+            echo "### Trivy: \`$image\`"
+            echo '```'
+            cat /tmp/trivy.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

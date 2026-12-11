@@ -1,25 +1,42 @@
+# main-patched: dependency / base-image bumps target the patched branch.
+# Dependabot reads this file from the DEFAULT branch, so main-patched must be default.
 version: 2
 updates:
-  - package-ecosystem: uv
+  - package-ecosystem: docker
     directory: '/'
     schedule:
-      interval: yearly
-    target-branch: dev
-
-  - package-ecosystem: pip
-    directory: '/backend'
-    schedule:
-      interval: yearly
-    target-branch: dev
+      interval: daily
+    target-branch: main-patched
 
   - package-ecosystem: github-actions
     directory: '/'
     schedule:
-      interval: yearly
-    target-branch: dev
+      interval: weekly
+    target-branch: main-patched
+
+  - package-ecosystem: uv
+    directory: '/'
+    schedule:
+      interval: weekly
+    target-branch: main-patched
+    groups:
+      python:
+        patterns: ['*']
+
+  - package-ecosystem: pip
+    directory: '/backend'
+    schedule:
+      interval: weekly
+    target-branch: main-patched
+    groups:
+      python:
+        patterns: ['*']
 
   - package-ecosystem: npm
     directory: '/'
     schedule:
-      interval: yearly
-    target-branch: dev
+      interval: weekly
+    target-branch: main-patched
+    groups:
+      npm:
+        patterns: ['*']
